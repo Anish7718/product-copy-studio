@@ -1,0 +1,23 @@
+﻿# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Generated output
+output/
+*.json
+
+# Backup files
+*.backup.py
+copywriter.pre-*.py
+copywriter.before-*.py
+
+# Editors and OS
+.vscode/
+.DS_Store
+Thumbs.db
