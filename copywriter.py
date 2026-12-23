@@ -1,14 +1,10 @@
-"""
-copywriter.py
-ShopNest Product Copy Studio - Ollama Edition.
-"""
-
-import csv
+﻿import csv
 import json
 import os
 import re
 from pathlib import Path
 
+import streamlit as st
 from dotenv import load_dotenv
 from openai import (
     APIConnectionError,
@@ -18,86 +14,142 @@ from openai import (
     OpenAI,
     RateLimitError,
 )
+from schema import ProductListing
 
-from schema import ProductListing, check_listing
+load_dotenv()
 
+HERE = Path(__file__).parent
 
-# 1. Configuration
-HERE = Path(__file__).resolve().parent
-load_dotenv(HERE / ".env", override=False)
+def config_value(name, default=""):
+    value = os.getenv(name, "")
 
+    if not value:
+        try:
+            value = st.secrets.get(name, default)
+        except Exception:
+            value = default
 
-def get_settings() -> dict:
-    """Load local Ollama configuration."""
-    provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
-    if provider != "ollama":
-        raise ValueError("This version currently supports Ollama only.")
-
-    endpoint = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1").strip()
-    deployment = os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct").strip()
-    if not endpoint or not deployment:
-        raise RuntimeError("OLLAMA_BASE_URL or OLLAMA_MODEL is missing in .env.")
-
-    return {
-        "provider": "ollama",
-        "endpoint": endpoint,
-        "deployment": deployment,
-        "api_key": "ollama",
-    }
+    return str(value).strip()
 
 
-def create_client(settings: dict) -> OpenAI:
-    """Create an OpenAI-compatible Ollama client."""
+def get_settings():
+
+    provider = config_value("LLM_PROVIDER", "ollama").lower()
+
+    if provider == "groq":
+        api_key = config_value("GROQ_API_KEY")
+        model = config_value("GROQ_MODEL")
+
+        if not api_key:
+            raise RuntimeError("Missing GROQ_API_KEY in Streamlit Secrets.")
+
+        if not model:
+            raise RuntimeError("Missing GROQ_MODEL in Streamlit Secrets.")
+
+        return {
+            "provider": "groq",
+            "api_key": api_key,
+            "endpoint": "https://api.groq.com/openai/v1",
+            "deployment": model,
+        }
+
+    if provider == "ollama":
+        return {
+            "provider": "ollama",
+            "api_key": "ollama",
+            "endpoint": config_value(
+                "OLLAMA_BASE_URL",
+                "http://127.0.0.1:11434/v1"
+            ),
+            "deployment": config_value(
+                "OLLAMA_MODEL",
+                "qwen2.5:3b-instruct"
+            ),
+        }
+
+    if provider == "azure":
+        endpoint = config_value("AZURE_OPENAI_ENDPOINT")
+        api_key = config_value("AZURE_OPENAI_API_KEY")
+        deployment = config_value("AZURE_OPENAI_DEPLOYMENT")
+
+        if not all([endpoint, api_key, deployment]):
+            raise RuntimeError("Azure configuration is incomplete.")
+
+        return {
+            "provider": "azure",
+            "api_key": api_key,
+            "endpoint": endpoint.rstrip("/") + "/openai/v1",
+            "deployment": deployment,
+        }
+
+    raise RuntimeError(f"Unsupported LLM provider: {provider}")
+
+
+def create_client(settings):
+
     return OpenAI(
         base_url=settings["endpoint"],
-        api_key="ollama",
+        api_key=settings["api_key"],
         timeout=180.0,
-        max_retries=0,
     )
 
 
-# 2. Product data
-def load_products() -> list[dict]:
-    """Load catalogue products from CSV."""
-    with open(HERE / "data" / "products.csv", encoding="utf-8-sig", newline="") as file:
-        return list(csv.DictReader(file))
+def load_products():
+
+    with open(
+        HERE / "data" / "products.csv",
+        encoding="utf-8-sig",
+        newline=""
+    ) as f:
+        return list(csv.DictReader(f))
 
 
-def product_facts(product: dict) -> str:
-    """Labelled product facts. Price is intentionally excluded."""
-    features = [f.strip() for f in product["features"].split(";") if f.strip()]
+def product_facts(product):
+
+    features = "; ".join(
+        x.strip() for x in product["features"].split(";")
+    )
+
     return (
         f"Product name: {product['name']}\n"
-        f"Store category: {product.get('category', '').strip()}\n"
+        f"Category: {product['category']}\n"
         f"Material: {product['material']}\n"
         f"Size: {product['dimensions']}\n"
-        f"Key features: {'; '.join(features)}\n"
-        f"Target audience: {product['audience']}"
+        f"Key features: {features}\n"
+        f"Made for: {product['audience']}"
     )
 
 
-# 3. Brand voice and examples
-BRAND_VOICE = (HERE / "prompts" / "brand_voice.md").read_text(encoding="utf-8-sig")
+BRAND_VOICE = (
+    HERE / "prompts" / "brand_voice.md"
+).read_text(encoding="utf-8-sig")
+
 EXAMPLES = json.loads(
     (HERE / "prompts" / "examples.json").read_text(encoding="utf-8-sig")
 )
 
-ALLOWED_CATEGORIES = ["Cookware", "Storage", "Tableware", "Home decor", "Cleaning"]
 
+def few_shot_messages():
 
-def few_shot_messages() -> list[dict]:
-    """Build few-shot conversation examples."""
     messages = []
-    for example in EXAMPLES:
-        messages.append({"role": "user", "content": example["facts"]})
+
+    for ex in EXAMPLES:
+        messages.append({
+            "role": "user",
+            "content": ex["facts"]
+        })
+
         messages.append({
             "role": "assistant",
-            "content": json.dumps(example["listing"], ensure_ascii=False),
+            "content": json.dumps(
+                ex["listing"],
+                ensure_ascii=False
+            )
         })
+
     return messages
 
 
-# 4. Prompt Lab
 LEVELS = {
     1: "Basic: one-line request",
     2: "Engineered: role + rules",
@@ -105,195 +157,116 @@ LEVELS = {
 }
 
 
-def write_copy(client: OpenAI, deployment: str, product: dict, level: int) -> tuple[str, int]:
-    """Generate free-text product copy at three prompt levels."""
-    if level not in LEVELS:
-        raise ValueError("Prompt level must be 1, 2 or 3.")
+def _chat(client, deployment, messages, max_tokens=800, json_mode=False):
+
+    kwargs = {
+        "model": deployment,
+        "messages": messages,
+        "temperature": 0.2 if json_mode else 0.7,
+        "max_tokens": max_tokens,
+    }
+
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+
+    return client.chat.completions.create(**kwargs)
+
+
+def write_copy(client, deployment, product, level):
 
     if level == 1:
         messages = [{
             "role": "user",
-            "content": f"Write a product description for {product['name']}.",
+            "content": f"Write a product description for {product['name']}."
         }]
+
+    elif level == 2:
+        messages = [
+            {"role": "system", "content": BRAND_VOICE},
+            {"role": "user", "content": product_facts(product)}
+        ]
+
     else:
-        messages = [{"role": "system", "content": BRAND_VOICE}]
-        if level == 3:
-            messages += few_shot_messages()
-        messages.append({"role": "user", "content": product_facts(product)})
+        messages = [
+            {"role": "system", "content": BRAND_VOICE}
+        ] + few_shot_messages() + [
+            {"role": "user", "content": product_facts(product)}
+        ]
 
-    response = client.chat.completions.create(
-        model=deployment, messages=messages, temperature=0.7, max_tokens=500,
+    response = _chat(
+        client,
+        deployment,
+        messages,
+        max_tokens=500
     )
-    content = response.choices[0].message.content or ""
-    tokens = response.usage.total_tokens if response.usage else 0
-    return content.strip(), tokens
+
+    return (
+        response.choices[0].message.content or "",
+        response.usage.total_tokens
+    )
 
 
-# 5. Price protection
-PRICE_PATTERN = re.compile(
-    r"₹|\bRs\b\.?|\bRs\.?(?=\d)|\bINR\b|\brupees?\b|\bpric(?:e|es|ed|ing)\b|"
-    r"\bcosts?\b|\bdiscount\w*|\boffers?\b|\bdeals?\b|\bsale\b|\bcheap\w*|"
-    r"\baffordable\b|\bbudget\b|\bvalue for money\b",
-    re.IGNORECASE,
-)
+def generate_listing(client, deployment, product):
 
+    instructions = (
+        BRAND_VOICE
+        + "\nReturn one JSON object matching the required ProductListing schema. "
+        + "\nThe category MUST be exactly: "
+        + product["category"]
+        + "\nNever mention the product price."
+        + "\nDo not invent product features."
+    )
 
-def find_price_terms(data: dict, product: dict) -> list[str]:
-    """Return price-related words found anywhere in the listing."""
-    values = [v for k, v in data.items() if k != "category"]
-    text = json.dumps(values, ensure_ascii=False)
-    found = [m.group(0) for m in PRICE_PATTERN.finditer(text)]
-
-    price = re.sub(r"\.0+$", "", str(product.get("price_inr", "")).strip())
-    if price:
-        number = rf"(?<!\d){re.escape(price)}(?!\d)"
-        if re.search(number, text) and not re.search(number, product_facts(product)):
-            found.append(price)
-
-    return sorted(set(found))
-
-
-def remove_price_text(value):
-    """Last resort: drop sentences or list items that mention price."""
-    if isinstance(value, str):
-        value = re.sub(r"\boffers\b", "gives", value, flags=re.IGNORECASE)
-        value = re.sub(r"\bRs\.\s*", "Rs ", value)
-        sentences = re.split(r"(?<=[.!?])\s+", value)
-        return " ".join(s for s in sentences if not PRICE_PATTERN.search(s))
-    if isinstance(value, list):
-        cleaned = [remove_price_text(item) for item in value]
-        return [item for item in cleaned if item]
-    return value
-
-
-# 6. Structured listing generation
-def build_listing_instructions(product: dict) -> str:
-    """Build strict listing-generation instructions."""
-    category = product.get("category", "").strip()
-    if category not in ALLOWED_CATEGORIES:
-        raise ValueError(f"Invalid source category: {category}")
-
-    schema = json.dumps(ProductListing.model_json_schema(), ensure_ascii=False)
-
-    return f"""
-You are ShopNest's professional e-commerce copywriter.
-Generate one accurate product listing using ONLY the supplied product facts.
-
-STRICT CATEGORY RULE:
-You MUST return this exact category: {category}
-
-STRICT PRICE RULES:
-- Never mention the product price.
-- Never use these: price, cost, offer, deal, discount, sale, budget,
-  affordable, value for money, ₹, INR, Rs.
-- Product dimensions and quantities are allowed.
-
-FACTUAL ACCURACY:
-- Do not invent materials, certifications, benefits or warranties.
-- Use simple, natural Indian English.
-
-BRAND VOICE:
-{BRAND_VOICE}
-
-OUTPUT REQUIREMENTS:
-- Return only one JSON object matching this JSON schema:
-{schema}
-- Title at most 70 characters. Meta description at most 155 characters.
-- 3 to 5 bullet points. 5 to 8 lowercase SEO keywords.
-- Image alt text at most 125 characters.
-"""
-
-
-def extract_json(content: str) -> dict:
-    """Extract a JSON object from model output."""
-    start = (content or "").find("{")
-    end = (content or "").rfind("}")
-    if start == -1 or end < start:
-        raise ValueError("Model did not return a valid JSON object.")
-    return json.loads(content[start:end + 1])
-
-
-def generate_listing(
-    client: OpenAI,
-    deployment: str,
-    product: dict,
-    max_attempts: int = 3,
-) -> tuple[ProductListing, int]:
-    """
-    Generate one validated listing.
-
-    A bad output is sent back to the model with the exact problem.
-    The category always comes from the CSV, never from the model.
-    """
     messages = [
-        {"role": "system", "content": build_listing_instructions(product)},
-        *few_shot_messages(),
-        {"role": "user", "content": product_facts(product)},
+        {"role": "system", "content": instructions}
+    ] + few_shot_messages() + [
+        {"role": "user", "content": product_facts(product)}
     ]
-    category = product["category"].strip()
-    total_tokens = 0
-    last_error = ""
 
-    for attempt in range(1, max_attempts + 1):
-        response = client.chat.completions.create(
-            model=deployment,
-            messages=messages,
-            temperature=0.2 + 0.15 * (attempt - 1),
-            max_tokens=900,
-            response_format={"type": "json_object"},
-        )
-        content = response.choices[0].message.content or ""
-        total_tokens += response.usage.total_tokens if response.usage else 0
-
-        try:
-            data = extract_json(content)
-            data["category"] = category
-
-            terms = find_price_terms(data, product)
-            if terms:
-                if attempt < max_attempts:
-                    raise ValueError(f"Remove these price-related words: {', '.join(terms)}")
-                data = {
-                    k: v if k == "category" else remove_price_text(v)
-                    for k, v in data.items()
-                }
-                if find_price_terms(data, product) or not all(data.values()):
-                    raise ValueError("Price text could not be removed safely.")
-
-            listing = ProductListing.model_validate(data)
-            issues = check_listing(listing, product)
-            if issues and attempt < max_attempts:
-                raise ValueError(" ".join(issues))
-            return listing, total_tokens
-
-        except ValueError as exc:  # covers JSON and Pydantic errors
-            last_error = str(exc)
-            messages += [
-                {"role": "assistant", "content": content},
-                {
-                    "role": "user",
-                    "content": f"Fix this problem and return the full JSON again:\n{last_error}",
-                },
-            ]
-
-    raise ValueError(
-        f"Invalid listing after {max_attempts} attempts: {last_error}"
+    response = _chat(
+        client,
+        deployment,
+        messages,
+        max_tokens=1200,
+        json_mode=True
     )
 
+    content = response.choices[0].message.content
 
-# 7. Friendly errors
-def friendly_error(exc: Exception) -> str:
-    """Convert technical errors into understandable messages."""
+    if not content:
+        raise ValueError("The model returned an empty response.")
+
+    try:
+        data = json.loads(content)
+
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", content, re.DOTALL)
+
+        if not match:
+            raise ValueError("Model did not return valid JSON.")
+
+        data = json.loads(match.group())
+
+    listing = ProductListing.model_validate(data)
+
+    return listing, response.usage.total_tokens
+
+
+def friendly_error(exc):
+
     if isinstance(exc, AuthenticationError):
-        return "Authentication failed. Check the local model configuration."
+        return "API authentication failed. Check the provider API key."
+
     if isinstance(exc, NotFoundError):
-        return "Model not found. Check the OLLAMA_MODEL setting."
+        return "Model or API endpoint not found. Check the model ID."
+
     if isinstance(exc, RateLimitError):
-        return "Model request was rate limited. Please wait and retry."
+        return "Rate limit reached. Wait and retry."
+
     if isinstance(exc, APIConnectionError):
-        return "Could not connect to Ollama. Check whether it is running on port 11434."
+        return "Could not connect to the LLM provider. Check connectivity."
+
     if isinstance(exc, BadRequestError):
-        return f"Request rejected by Ollama: {exc}"
-    if isinstance(exc, ValueError):
-        return str(exc)
-    return f"Unexpected error: {exc}"
+        return f"Request rejected: {exc}"
+
+    return f"Generation error: {exc}"
