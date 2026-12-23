@@ -1,4 +1,4 @@
-﻿# Environment and secrets
+﻿# Secrets
 .env
 .env.*
 !.env.example
@@ -8,11 +8,11 @@
 __pycache__/
 *.pyc
 
-# Generated output
+# Generated files
 output/
-*.json
+listings.json
 
-# Backup files
+# Backups
 *.backup.py
 copywriter.pre-*.py
 copywriter.before-*.py
