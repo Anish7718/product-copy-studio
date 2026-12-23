@@ -36,3 +36,9 @@ AI-powered e-commerce product listing generator.
 
 The current application uses a locally running Ollama server.
 A hosted model endpoint is required for cloud deployment.
+
+# ShopNest – AI Product Copy Studio
+
+🚀 **Live Demo:** [Open ShopNest Application](https://shopnest-storelist-studio.streamlit.app/)
+
+💻 **GitHub Repository:** https://github.com/Anish7718/product-copy-studio
